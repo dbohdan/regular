@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/mna/starstruct"
@@ -129,6 +130,17 @@ func (j JobConfig) addToQueueIfDue(runner jobRunner, t time.Time) error {
 }
 
 func loadJob(env denv.Env, path string) (JobConfig, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return JobConfig{}, err
+	}
+
+	return loadJobSource(env, path, src)
+}
+
+// loadJobSource evaluates a job configuration from src rather than by
+// reading path, so callers can hash and load the same bytes.
+func loadJobSource(env denv.Env, path string, src []byte) (JobConfig, error) {
 	thread := &starlark.Thread{Name: "job"}
 
 	job := JobConfig{
@@ -154,7 +166,7 @@ func loadJob(env denv.Env, path string) (JobConfig, error) {
 		&syntax.FileOptions{},
 		thread,
 		path,
-		nil,
+		src,
 		predeclared,
 	)
 	if err != nil {

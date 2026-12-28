@@ -1,25 +1,53 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"log"
 	"os"
-	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/bep/debounce"
-	"github.com/syncthing/notify"
 
 	"dbohdan.com/denv"
 )
 
 type jobScheduler struct {
 	byName map[string]JobConfig
+	// entries holds the load state of each job: the file digests of its
+	// last successful load and, if the latest attempt failed, its error.
+	entries map[string]*jobEntry
 
-	mu sync.RWMutex
+	configRoot string
+
+	mu     sync.RWMutex
+	scanMu sync.Mutex
+}
+
+type envFileState struct {
+	sum    [sha256.Size]byte
+	exists bool
+}
+
+// jobLoadKey identifies the inputs a job was last loaded from: global.env,
+// its config.star, and its optional job.env.
+type jobLoadKey struct {
+	global envFileState
+	config [sha256.Size]byte
+	jobEnv envFileState
+}
+
+type jobEntry struct {
+	// key of the last successful load
+	key jobLoadKey
+	// failed records that the latest attempt failed, along with the key
+	// and message of that attempt.
+	failed    bool
+	failedKey jobLoadKey
+	lastErr   string
 }
 
 type updateJobsResult int
@@ -32,8 +60,16 @@ const (
 
 func newJobScheduler() *jobScheduler {
 	return &jobScheduler{
-		byName: make(map[string]JobConfig),
+		byName:  make(map[string]JobConfig),
+		entries: make(map[string]*jobEntry),
 	}
+}
+
+// newJobSchedulerFor returns a scheduler that scans the given config root.
+func newJobSchedulerFor(configRoot string) *jobScheduler {
+	jsc := newJobScheduler()
+	jsc.configRoot = configRoot
+	return jsc
 }
 
 func (jsc *jobScheduler) addDueJobsToQueue(runner jobRunner, t time.Time) error {
@@ -48,37 +84,6 @@ func (jsc *jobScheduler) addDueJobsToQueue(runner jobRunner, t time.Time) error 
 	}
 
 	return nil
-}
-
-func (jsc *jobScheduler) exists(name string) bool {
-	jsc.mu.RLock()
-	_, exists := jsc.byName[name]
-	jsc.mu.RUnlock()
-
-	return exists
-}
-
-func (jsc *jobScheduler) loadAll(configRoot string) ([]string, error) {
-	loadedJobs := []string{}
-	err := filepath.Walk(configRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		if !info.IsDir() && filepath.Base(path) == jobConfigFileName {
-			jobName := jobNameFromPath(path)
-			_, _, err := jsc.update(configRoot, path)
-			if err == nil {
-				loadedJobs = append(loadedJobs, jobName)
-			} else {
-				logJobPrintf(jobName, "Error at startup: %v", err)
-			}
-		}
-
-		return nil
-	})
-
-	return loadedJobs, err
 }
 
 func (jsc *jobScheduler) schedule(runner jobRunner) error {
@@ -117,6 +122,240 @@ func (jsc *jobScheduler) schedule(runner jobRunner) error {
 	}
 
 	return nil
+}
+
+// scanLoop rescans the config directory every scanInterval.
+func (jsc *jobScheduler) scanLoop() {
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if _, err := jsc.scan(jsc.configRoot); err != nil {
+			log.Printf("Failed to scan config directory: %v", err)
+		}
+	}
+}
+
+// readTrackedFile returns the contents of path and whether it exists.
+// A missing file is not an error.
+func readTrackedFile(path string) ([]byte, envFileState, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, envFileState{exists: false}, nil
+		}
+		return nil, envFileState{}, err
+	}
+
+	return data, envFileState{sum: sha256.Sum256(data), exists: true}, nil
+}
+
+// scan compares the files in configRoot with the last loaded state and
+// updates the job table. It returns the names of the jobs currently loaded.
+// A failed scan leaves the job table unchanged. A job is removed only when a
+// complete scan finds its config file gone; jobs whose files are unchanged
+// are not evaluated again.
+func (jsc *jobScheduler) scan(configRoot string) ([]string, error) {
+	jsc.scanMu.Lock()
+	defer jsc.scanMu.Unlock()
+
+	jsc.mu.RLock()
+	oldEntries := make(map[string]*jobEntry, len(jsc.entries))
+	for name, entry := range jsc.entries {
+		oldEntries[name] = entry
+	}
+	oldJobs := make(map[string]JobConfig, len(jsc.byName))
+	for name, job := range jsc.byName {
+		oldJobs[name] = job
+	}
+	jsc.mu.RUnlock()
+
+	// Discover job configs. Any failure here is a failed scan: it authorizes
+	// neither additions nor removals.
+	configPaths := make(map[string][]string)
+	err := filepath.Walk(configRoot, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && filepath.Base(path) == jobConfigFileName {
+			name := jobNameFromPath(path)
+			configPaths[name] = append(configPaths[name], path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("error scanning config directory: %w", err)
+	}
+
+	// Read and parse global.env once per scan. A missing file is valid; a
+	// read or parse error leaves all jobs on their last good configurations.
+	globalEnvPath := filepath.Join(configRoot, globalEnvFileName)
+	globalEnvBytes, globalEnvState, err := readTrackedFile(globalEnvPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read global env file: %w", err)
+	}
+
+	baseEnv := denv.OS()
+	if globalEnvState.exists {
+		parsed, err := denv.Parse(bytes.NewReader(globalEnvBytes), true, baseEnv)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load global env file: %w", err)
+		}
+		baseEnv = denv.Merge(baseEnv, parsed)
+	}
+
+	names := make([]string, 0, len(configPaths))
+	for name := range configPaths {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	newEntries := make(map[string]*jobEntry, len(oldEntries))
+	newJobs := make(map[string]JobConfig, len(oldJobs))
+	for name, job := range oldJobs {
+		newJobs[name] = job
+	}
+	for name, entry := range oldEntries {
+		newEntries[name] = entry
+	}
+
+	for _, name := range names {
+		// recordFailure keeps the job's existing configuration (if any) and
+		// remembers the failure, logging it once per distinct error and key.
+		recordFailure := func(key jobLoadKey, errMsg string) {
+			entry := &jobEntry{failed: true, failedKey: key, lastErr: errMsg}
+			old := oldEntries[name]
+			if old == nil || !old.failed || old.failedKey != key || old.lastErr != errMsg {
+				logJobPrintf(name, "%s", errMsg)
+			}
+			newEntries[name] = entry
+		}
+
+		paths := configPaths[name]
+		if len(paths) > 1 {
+			slices.Sort(paths)
+			recordFailure(jobLoadKey{global: globalEnvState},
+				fmt.Sprintf("multiple config files for job %q: %s", name, strings.Join(paths, ", ")))
+			continue
+		}
+
+		jobPath := paths[0]
+
+		configBytes, _, readErr := readTrackedFile(jobPath)
+		if readErr != nil || configBytes == nil {
+			if readErr == nil {
+				readErr = fmt.Errorf("config file disappeared")
+			}
+			recordFailure(jobLoadKey{global: globalEnvState},
+				fmt.Sprintf("failed to read job config: %v", readErr))
+			continue
+		}
+		configSum := sha256.Sum256(configBytes)
+
+		jobDirPath := jobDir(jobPath)
+		jobEnvPath := filepath.Join(jobDirPath, jobEnvFileName)
+		jobEnvBytes, jobEnvState, readErr := readTrackedFile(jobEnvPath)
+		if readErr != nil {
+			recordFailure(jobLoadKey{global: globalEnvState, config: configSum},
+				fmt.Sprintf("failed to read job env file: %v", readErr))
+			continue
+		}
+
+		key := jobLoadKey{
+			global: globalEnvState,
+			config: configSum,
+			jobEnv: jobEnvState,
+		}
+
+		old := oldEntries[name]
+		if old != nil && !old.failed && old.key == key {
+			// Inputs are unchanged since the last successful load.
+			continue
+		}
+
+		job, loadErr := func() (JobConfig, error) {
+			env := denv.Merge(baseEnv)
+			if jobEnvState.exists {
+				parsed, err := denv.Parse(bytes.NewReader(jobEnvBytes), true, env)
+				if err != nil {
+					return JobConfig{}, fmt.Errorf("failed to load job env file: %v", err)
+				}
+				env = denv.Merge(env, parsed)
+			}
+			env[jobDirEnvVar] = jobDirPath
+
+			job, err := loadJobSource(env, jobPath, configBytes)
+			if err != nil {
+				return JobConfig{}, fmt.Errorf("failed to load job: %v", err)
+			}
+
+			return job, nil
+		}()
+
+		if loadErr != nil {
+			recordFailure(key, fmt.Sprintf("error loading job: %v", loadErr))
+			continue
+		}
+
+		newEntries[name] = &jobEntry{key: key}
+		if _, existed := oldJobs[name]; existed {
+			logJobPrintf(name, "Updated job")
+		} else {
+			logJobPrintf(name, "Added job")
+		}
+		newJobs[name] = job
+	}
+
+	// Remove jobs and load records whose config file was not found in this
+	// complete scan.
+	removed := []string{}
+	for name := range oldJobs {
+		if _, discovered := configPaths[name]; !discovered {
+			removed = append(removed, name)
+		}
+	}
+	for name := range oldEntries {
+		if _, discovered := configPaths[name]; !discovered {
+			delete(newEntries, name)
+		}
+	}
+	slices.Sort(removed)
+	for _, name := range removed {
+		delete(newJobs, name)
+		logJobPrintf(name, "Removed job because config file is gone")
+	}
+
+	jsc.mu.Lock()
+	jsc.byName = newJobs
+	jsc.entries = newEntries
+	jsc.mu.Unlock()
+
+	loaded := make([]string, 0, len(newJobs))
+	for name := range newJobs {
+		loaded = append(loaded, name)
+	}
+	slices.Sort(loaded)
+
+	return loaded, nil
+}
+
+// refresh rescans the config directory immediately and reports a scan error.
+func (jsc *jobScheduler) refresh() error {
+	_, err := jsc.scan(jsc.configRoot)
+	return err
+}
+
+// loadError returns the error of the most recent failed load for name, if any.
+func (jsc *jobScheduler) loadError(name string) string {
+	jsc.mu.RLock()
+	defer jsc.mu.RUnlock()
+
+	entry, ok := jsc.entries[name]
+	if !ok || !entry.failed {
+		return ""
+	}
+
+	return entry.lastErr
 }
 
 func (jsc *jobScheduler) update(configRoot, jobPath string) (updateJobsResult, *JobConfig, error) {
@@ -171,116 +410,6 @@ func (jsc *jobScheduler) remove(name string) error {
 	}
 
 	delete(jsc.byName, name)
-	return nil
-}
-
-func (jsc *jobScheduler) removeAll() {
-	jsc.mu.Lock()
-	defer jsc.mu.Unlock()
-
-	jsc.byName = make(map[string]JobConfig)
-}
-
-// globalEnvDebounceKey is the per-job-debouncer key reserved for global.env
-// reloads. Job names cannot contain a path separator, so this can never
-// collide with a real job name.
-const globalEnvDebounceKey = "/global.env"
-
-func (jsc *jobScheduler) watchChanges(configRoot string, eventChan <-chan notify.EventInfo) error {
-	var debouncerMu sync.Mutex
-	debouncers := map[string]func(func()){}
-	debouncerFor := func(key string) func(func()) {
-		debouncerMu.Lock()
-		defer debouncerMu.Unlock()
-
-		d, ok := debouncers[key]
-		if !ok {
-			d = debounce.New(debounceInterval)
-			debouncers[key] = d
-		}
-
-		return d
-	}
-
-	for eventInfo := range eventChan {
-		event := eventInfo.Event()
-		eventPath := eventInfo.Path()
-
-		basename := filepath.Base(eventPath)
-		jobName := jobNameFromPath(eventPath)
-		jobConfigPath := path.Join(configRoot, jobName, jobConfigFileName)
-
-		handleUpdate := func() {
-			res, _, err := jsc.update(configRoot, jobConfigPath)
-			if err != nil {
-				// If the file doesn't exist or there is another error, remove the job.
-				removeErr := jsc.remove(jobName)
-				if removeErr == nil {
-					if os.IsNotExist(err) {
-						logJobPrintf(jobName, "Removed job because config file is gone")
-					} else {
-						logJobPrintf(jobName, "Removed job after update error: %v", err)
-					}
-				} else {
-					// Log both errors if removal fails.
-					logJobPrintf(jobName, "Failed to remove job: %v (original error: %v)", removeErr, err)
-				}
-
-				// Do not proceed after handling an error or job removal.
-				return
-			}
-
-			switch res {
-
-			case jobsNoChanges:
-				// This case might not happen often with file events, but log just in case.
-				logJobPrintf(jobName, "Job checked; no effective changes detected")
-
-			case jobsUpdated:
-				logJobPrintf(jobName, "Updated job")
-
-			case jobsAddedNew:
-				logJobPrintf(jobName, "Added job")
-			}
-		}
-
-		if basename == globalEnvFileName {
-			debouncerFor(globalEnvDebounceKey)(func() {
-				jsc.removeAll()
-				loadedJobs, err := jsc.loadAll(configRoot)
-				if err == nil {
-					log.Printf("Reloaded jobs because global env file changed: %s", strings.Join(loadedJobs, ", "))
-				} else {
-					log.Printf("Failed to reload jobs because global env file changed: %v", err)
-				}
-			})
-		} else if basename == jobConfigFileName {
-			if _, err := os.Stat(eventPath); err == nil {
-				// Debounce updates to handle rapid saves.
-				debouncerFor(jobName)(handleUpdate)
-			} else if os.IsNotExist(err) {
-				// If the file doesn't exist by the time debounce runs, treat as removal
-				errRemove := jsc.remove(jobName)
-				if errRemove == nil {
-					logJobPrintf(jobName, "Removed job because config file is gone")
-				} else {
-					logJobPrintf(jobName, "Failed to remove job with config file gone: %v", errRemove)
-				}
-			} else {
-				logJobPrintf(jobName, "Error calling os.Stat on file %q before update: %v", eventPath, err)
-			}
-		} else if basename == jobEnvFileName && jsc.exists(jobName) {
-			debouncerFor(jobName)(handleUpdate)
-		} else if event == notify.Create {
-			// Handle creation of other files or dirs.
-			// If a directory is created, check if it contains a job config file.
-			if info, err := os.Stat(eventPath); err == nil && info.IsDir() {
-				if _, err := os.Stat(jobConfigPath); err == nil {
-					debouncerFor(jobName)(handleUpdate)
-				}
-			}
-		}
-	}
-
+	delete(jsc.entries, name)
 	return nil
 }

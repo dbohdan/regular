@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/gofrs/flock"
-	"github.com/syncthing/notify"
 )
 
 func (r *StartCmd) Run(config Config) error {
@@ -38,18 +37,9 @@ func runService(config Config) error {
 		_ = fileLock.Unlock()
 	}()
 
-	jsc := newJobScheduler()
+	jsc := newJobSchedulerFor(config.ConfigRoot)
 
-	eventChan := make(chan notify.EventInfo, 1)
-
-	// "..." indicates recursive watching.
-	watchPath := filepath.Join(config.ConfigRoot, "...")
-	if err := notify.Watch(watchPath, eventChan, notify.Create, notify.Rename, notify.Remove, notify.Write); err != nil {
-		return fmt.Errorf("failed to create watcher: %w", err)
-	}
-	defer notify.Stop(eventChan)
-
-	loadedJobs, err := jsc.loadAll(config.ConfigRoot)
+	loadedJobs, err := jsc.scan(config.ConfigRoot)
 	if err != nil {
 		return fmt.Errorf("error looking for jobs in config dir: %w", err)
 	}
@@ -79,9 +69,7 @@ func runService(config Config) error {
 	go withLog(func() error {
 		return jsc.schedule(runner)
 	})
-	go withLog(func() error {
-		return jsc.watchChanges(config.ConfigRoot, eventChan)
-	})
+	go jsc.scanLoop()
 	go runner.run()
 	go serveSocket(listener, jsc, runner)
 

@@ -15,7 +15,8 @@
 - Job queues to configure what jobs run sequentially and in parallel
 - Built-in logging and status reporting
 - Built-in email notifications on localhost
-- Hot reloading of job configuration on file change
+- Hot reloading of job configuration: the config directory is rescanned every 5 seconds
+  (see [`DESIGN.md`](DESIGN.md) for the reasoning)
 
 ## Installation
 

@@ -48,9 +48,9 @@ const (
 
 	timestampFormat = "2006-01-02 15:04:05 -0700"
 
-	debounceInterval = 100 * time.Millisecond
 	maxMissedTime    = time.Hour
 	runInterval      = time.Second
+	scanInterval     = 5 * time.Second
 	scheduleInterval = time.Minute
 
 	defaultLogLines  = 10

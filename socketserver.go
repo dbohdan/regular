@@ -95,9 +95,20 @@ func runOverSocket(jsc *jobScheduler, runner jobRunner, sender *frameSender, req
 		_ = sender.send(Frame{Type: frameLog, Msg: msg})
 	}
 
+	// Refresh job configuration before selecting the job, so an edit made
+	// just before `regular run` is taken into account.
+	if err := jsc.refresh(); err != nil {
+		sendExit(exitError, fmt.Sprintf("failed to scan config directory: %v", err))
+		return
+	}
+
 	jsc.mu.RLock()
 	job, ok := jsc.byName[req.Job]
 	jsc.mu.RUnlock()
+	if loadErr := jsc.loadError(req.Job); loadErr != "" {
+		sendExit(exitError, fmt.Sprintf("job %q failed to load: %s", req.Job, loadErr))
+		return
+	}
 	if !ok {
 		sendExit(exitError, fmt.Sprintf("unknown job: %q", req.Job))
 		return
