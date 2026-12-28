@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/fatih/color"
+	"github.com/gofrs/flock"
 	"golang.org/x/term"
 
 	"dbohdan.com/denv"
@@ -43,6 +44,17 @@ func (s *StatusCmd) Run(config Config) error {
 		return err
 	}
 	defer db.close()
+
+	runningJobs, err := db.getRunningJobs()
+	if err != nil {
+		return fmt.Errorf("error getting running jobs: %w", err)
+	}
+	lockHeld, lockKnown := daemonLockHeld(config.StateRoot)
+
+	runningByName := make(map[string][]RunningJob)
+	for _, rj := range runningJobs {
+		runningByName[rj.JobName] = append(runningByName[rj.JobName], rj)
+	}
 
 	secret := regexp.MustCompile(secretRegexp)
 
@@ -101,6 +113,22 @@ func (s *StatusCmd) Run(config Config) error {
 		fmt.Println("    jitter:", formatDuration(job.Jitter))
 		fmt.Println("    log:", boolYesNo(job.Log))
 		fmt.Println("    queue:", job.QueueName())
+
+		if rows := runningByName[job.Name]; len(rows) > 0 {
+			for _, rj := range rows {
+				note := ""
+				if lockKnown && !lockHeld {
+					note = " (stale; daemon not running)"
+				}
+				if rj.QueueName != "" && rj.QueueName != job.QueueName() {
+					fmt.Printf("    running: yes since %s (queue %s)%s\n", rj.Started.Format(timestampFormat), rj.QueueName, note)
+				} else {
+					fmt.Printf("    running: yes since %s%s\n", rj.Started.Format(timestampFormat), note)
+				}
+			}
+		} else {
+			fmt.Println("    running: no")
+		}
 		fmt.Println()
 
 		completed, err := db.getLastCompleted(job.Name)
@@ -164,4 +192,28 @@ func getTermWidth() int {
 	}
 
 	return 80
+}
+
+// daemonLockHeld reports whether the daemon currently holds app.lock. It
+// probes non-blockingly and never creates the state directory. The second
+// return value is false if the lock state could not be determined.
+func daemonLockHeld(stateRoot string) (held bool, known bool) {
+	lockPath := filepath.Join(stateRoot, appLockFileName)
+	if _, err := os.Stat(lockPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, true
+		}
+		return false, false
+	}
+
+	fileLock := flock.New(lockPath)
+	locked, err := fileLock.TryLock()
+	if err != nil {
+		return false, false
+	}
+	if locked {
+		_ = fileLock.Unlock()
+		return false, true
+	}
+	return true, true
 }

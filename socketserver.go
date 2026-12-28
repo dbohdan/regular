@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -43,11 +44,29 @@ func listenSocket(path string) (net.Listener, error) {
 	return listener, nil
 }
 
-// serveSocket runs the accept loop until the listener is closed. Each
-// connection is handled in its own goroutine.
-func serveSocket(listener net.Listener, jsc *jobScheduler, runner jobRunner) {
+// socketServer accepts connections and tracks handler goroutines so shutdown
+// can wait for final response frames to be written.
+type socketServer struct {
+	listener net.Listener
+	jsc      *jobScheduler
+	runner   *jobRunner
+
+	wg sync.WaitGroup
+}
+
+func newSocketServer(listener net.Listener, jsc *jobScheduler, runner *jobRunner) *socketServer {
+	return &socketServer{
+		listener: listener,
+		jsc:      jsc,
+		runner:   runner,
+	}
+}
+
+// serve runs the accept loop until the listener is closed. Each connection
+// is handled in its own goroutine.
+func (s *socketServer) serve() {
 	for {
-		conn, err := listener.Accept()
+		conn, err := s.listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -56,13 +75,22 @@ func serveSocket(listener net.Listener, jsc *jobScheduler, runner jobRunner) {
 			continue
 		}
 
-		go handleConn(conn, jsc, runner)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			handleConn(conn, s.jsc, s.runner)
+		}()
 	}
+}
+
+// waitHandlers blocks until all connection handlers have finished.
+func (s *socketServer) waitHandlers() {
+	s.wg.Wait()
 }
 
 // handleConn reads one Request and submits it through the runner, streaming
 // stdout/stderr/log/exit frames back to the client.
-func handleConn(conn net.Conn, jsc *jobScheduler, runner jobRunner) {
+func handleConn(conn net.Conn, jsc *jobScheduler, runner *jobRunner) {
 	defer conn.Close()
 
 	dec := msgpack.NewDecoder(conn)
@@ -73,11 +101,15 @@ func handleConn(conn net.Conn, jsc *jobScheduler, runner jobRunner) {
 		_ = sender.send(Frame{Type: frameExit, Code: code, Error: errMsg})
 	}
 
+	// Prevent a silent client from blocking shutdown indefinitely while
+	// waiting for its request.
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	var req Request
 	if err := dec.Decode(&req); err != nil {
 		sendExit(exitError, fmt.Sprintf("failed to read request: %v", err))
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 
 	switch req.Verb {
 	case verbRun:
@@ -87,7 +119,7 @@ func handleConn(conn net.Conn, jsc *jobScheduler, runner jobRunner) {
 	}
 }
 
-func runOverSocket(jsc *jobScheduler, runner jobRunner, sender *frameSender, req Request) {
+func runOverSocket(jsc *jobScheduler, runner *jobRunner, sender *frameSender, req Request) {
 	sendExit := func(code int, errMsg string) {
 		_ = sender.send(Frame{Type: frameExit, Code: code, Error: errMsg})
 	}
@@ -123,7 +155,10 @@ func runOverSocket(jsc *jobScheduler, runner jobRunner, sender *frameSender, req
 	}
 
 	if req.Force {
-		runner.addJob(job)
+		if err := runner.addJob(job); err != nil {
+			sendExit(exitError, fmt.Sprintf("failed to queue job: %v", err))
+			return
+		}
 	} else {
 		lastCompleted, err := runner.lastCompleted(job.Name)
 		if err != nil {
@@ -140,7 +175,10 @@ func runOverSocket(jsc *jobScheduler, runner jobRunner, sender *frameSender, req
 			sendExit(exitOK, "")
 			return
 		}
-		runner.addJob(job)
+		if err := runner.addJob(job); err != nil {
+			sendExit(exitError, fmt.Sprintf("failed to queue job: %v", err))
+			return
+		}
 	}
 
 	cj := <-done

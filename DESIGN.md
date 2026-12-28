@@ -79,3 +79,32 @@ BLAKE2b (`golang.org/x/crypto/blake2b`) measured slower here (about 2.6 µs for 
 Raising the channel capacity to 1000 (or more) would have fixed the observed failure and is a one-line change, but it only moves the threshold.
 Events are still dropped whenever the consumer falls far enough behind, and drops are silent.
 The scan approach has no such threshold, and its cost is independent of how many files change and how quickly they change.
+
+## Daemon shutdown and running state
+
+### Running state
+
+`completed_jobs` only has rows for finished jobs, so a job that is running, or a daemon that died mid-run, was invisible.
+Running jobs are now recorded in a `running_jobs` table (`job_name`, `queue_name`, `started`) when the command starts.
+Completion inserts the `completed_jobs` row and deletes the `running_jobs` row in one transaction.
+`regular status` shows running jobs from that table.
+
+The `app.lock` file lock is the arbiter of liveness.
+A process that can run jobs holds it exclusively, so any `running_jobs` row present when a daemon acquires the lock belongs to a dead process.
+On startup the daemon converts those rows into `completed_jobs` rows with `exit_status = -1`, `error = "interrupted: regular exited while job was running"`, and `finished = started`.
+They are not emailed about.
+`status` probes the lock: if it is free, leftover running rows are marked stale.
+
+### Shutdown
+
+On SIGINT or SIGTERM the daemon stops accepting socket connections and stops scheduling, scanning, and the runner ticker.
+Queued jobs that have not started are dropped; socket clients waiting on them get an exit error frame.
+Running jobs get 10 seconds to finish normally and keep their real result.
+After that their contexts are cancelled, killing the child's process group (with `exec.Cmd`'s `Cancel` and `WaitDelay`), and they are recorded as `interrupted by shutdown` with `exit_status = -1` and no notification.
+The database is closed and the lock released only after all job goroutines and socket handlers have finished.
+
+### Daemon-only `regular run`
+
+`regular run` no longer has a standalone, no-daemon execution path.
+It connects to the daemon; if no socket exists or the connection fails, it reports an error.
+This keeps one execution lifecycle (queues, duplicate handling, shutdown, running rows) instead of two that can diverge.

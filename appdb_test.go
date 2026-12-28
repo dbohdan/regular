@@ -108,3 +108,127 @@ func TestJobRunnerDB(t *testing.T) {
 		t.Error("Expected nil for nonexistent job")
 	}
 }
+
+func TestRunningJobs(t *testing.T) {
+	db, err := openAppDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("openAppDB: %v", err)
+	}
+	defer db.close()
+
+	started := time.Now()
+	id1, err := db.insertRunningJob("job1", "q1", started)
+	if err != nil {
+		t.Fatalf("insertRunningJob: %v", err)
+	}
+	id2, err := db.insertRunningJob("job1", "q1", started)
+	if err != nil {
+		t.Fatalf("insertRunningJob duplicate: %v", err)
+	}
+
+	running, err := db.getRunningJobs()
+	if err != nil {
+		t.Fatalf("getRunningJobs: %v", err)
+	}
+	if len(running) != 2 {
+		t.Fatalf("got %d running jobs, want 2", len(running))
+	}
+
+	// Complete the first one: its running row is removed and a completed row
+	// is written in the same transaction.
+	cj := CompletedJob{Started: started, Finished: started.Add(time.Second), ExitStatus: 0}
+	if err := db.finishRunningJob(id1, "job1", cj, nil); err != nil {
+		t.Fatalf("finishRunningJob: %v", err)
+	}
+
+	running, err = db.getRunningJobs()
+	if err != nil {
+		t.Fatalf("getRunningJobs: %v", err)
+	}
+	if len(running) != 1 || running[0].ID != id2 {
+		t.Fatalf("running after finish = %+v, want only id %d", running, id2)
+	}
+
+	last, err := db.getLastCompleted("job1")
+	if err != nil {
+		t.Fatalf("getLastCompleted: %v", err)
+	}
+	if last == nil || last.ExitStatus != 0 {
+		t.Fatalf("last completed = %+v, want exit 0", last)
+	}
+
+	// Finishing an already-finished row is an error and rolls back.
+	if err := db.finishRunningJob(id1, "job1", cj, nil); err == nil {
+		t.Error("expected error finishing an already-finished running row")
+	}
+}
+
+func TestReconcileRunningJobs(t *testing.T) {
+	db, err := openAppDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("openAppDB: %v", err)
+	}
+	defer db.close()
+
+	// No rows: no-op.
+	reconciled, err := db.reconcileRunningJobs()
+	if err != nil {
+		t.Fatalf("reconcile (empty): %v", err)
+	}
+	if len(reconciled) != 0 {
+		t.Errorf("reconciled = %v, want none", reconciled)
+	}
+
+	started := time.Now().Add(-time.Hour)
+	if _, err := db.insertRunningJob("crashed", "q", started); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.insertRunningJob("duplicate", "q", started); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.insertRunningJob("duplicate", "q", started); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciled, err = db.reconcileRunningJobs()
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(reconciled) != 3 {
+		t.Fatalf("reconciled %d rows, want 3", len(reconciled))
+	}
+
+	running, err := db.getRunningJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != 0 {
+		t.Errorf("running rows left after reconcile: %+v", running)
+	}
+
+	last, err := db.getLastCompleted("crashed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last == nil {
+		t.Fatal("expected a completed row for the crashed job")
+	}
+	if last.Error != orphanedJobError {
+		t.Errorf("error = %q, want %q", last.Error, orphanedJobError)
+	}
+	if last.ExitStatus != interruptedExitStatus {
+		t.Errorf("exit status = %d, want %d", last.ExitStatus, interruptedExitStatus)
+	}
+	if !last.Started.Equal(started) || !last.Finished.Equal(started) {
+		t.Errorf("started/finished = %v/%v, want both %v", last.Started, last.Finished, started)
+	}
+
+	// Reconciling again is a no-op.
+	reconciled, err = db.reconcileRunningJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reconciled) != 0 {
+		t.Errorf("second reconcile returned %d rows, want 0", len(reconciled))
+	}
+}

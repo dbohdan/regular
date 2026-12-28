@@ -181,3 +181,129 @@ func callDaemon(sock string, req Request) (stdout, stderr []byte, exit Frame, er
 		}
 	}
 }
+
+func TestDaemonShutdownAndRunningState(t *testing.T) {
+	tmp := t.TempDir()
+	configDir := filepath.Join(tmp, "config")
+	stateDir := filepath.Join(tmp, "state")
+	sock := filepath.Join(tmp, "regular.sock")
+	marker := filepath.Join(tmp, "long-started")
+
+	mustWriteJob(t, configDir, "long", `
+command = ["sh", "-c", "touch `+marker+`; sleep 30"]
+log = False
+notify = "never"
+
+def should_run(**_):
+    return False
+`)
+	mustWriteJob(t, configDir, "queued", `
+command = ["sh", "-c", "echo should not run"]
+log = False
+notify = "never"
+
+def should_run(**_):
+    return False
+`)
+
+	binary := buildBinary(t)
+
+	cmd := exec.Command(binary,
+		"--config-dir", configDir,
+		"--state-dir", stateDir,
+		"--output", "-",
+		"start",
+	)
+	cmd.Env = append(os.Environ(), "REGULAR_SOCK="+sock)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_, _ = cmd.Process.Wait()
+	})
+
+	if err := waitForSocket(sock, 3*time.Second); err != nil {
+		t.Fatalf("daemon socket never appeared: %v", err)
+	}
+
+	// Start a long-running job and wait until it has begun executing.
+	go func() {
+		_, _, _, _ = callDaemon(sock, Request{Verb: verbRun, Job: "long", Force: true})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("long job never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// status should show the job as running.
+	statusOut, err := exec.Command(binary,
+		"--config-dir", configDir,
+		"--state-dir", stateDir,
+		"--output", "-",
+		"status", "long",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("status: %v\n%s", err, statusOut)
+	}
+	if !bytes.Contains(statusOut, []byte("running: yes")) {
+		t.Errorf("status output missing running line:\n%s", statusOut)
+	}
+
+	// Queue a second call behind the long job; it should get an error frame
+	// when the daemon shuts down rather than hanging forever.
+	queuedDone := make(chan Frame, 1)
+	go func() {
+		_, _, exit, _ := callDaemon(sock, Request{Verb: verbRun, Job: "long", Force: true})
+		queuedDone <- exit
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// Send SIGTERM: the long job outlives the grace period and is interrupted.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	select {
+	case err := <-waitCh:
+		if err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("daemon did not exit after SIGTERM")
+	}
+
+	select {
+	case exit := <-queuedDone:
+		if exit.Error == "" && exit.Code == 0 {
+			t.Error("expected an error frame for the interrupted request")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued socket client hung on shutdown")
+	}
+
+	// After shutdown, the long job is recorded as interrupted and no running
+	// row remains.
+	statusOut, err = exec.Command(binary,
+		"--config-dir", configDir,
+		"--state-dir", stateDir,
+		"--output", "-",
+		"status", "long",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("status after shutdown: %v\n%s", err, statusOut)
+	}
+	if !bytes.Contains(statusOut, []byte("running: no")) {
+		t.Errorf("status after shutdown still shows running:\n%s", statusOut)
+	}
+	if !bytes.Contains(statusOut, []byte("exit status: -1")) {
+		t.Errorf("status after shutdown missing interrupted exit status:\n%s", statusOut)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -111,7 +112,7 @@ func (j JobConfig) shouldRun(t time.Time, lastCompleted *CompletedJob) (bool, er
 	}
 }
 
-func (j JobConfig) addToQueueIfDue(runner jobRunner, t time.Time) error {
+func (j JobConfig) addToQueueIfDue(runner *jobRunner, t time.Time) error {
 	lastCompleted, err := runner.lastCompleted(j.Name)
 	if err != nil {
 		return err
@@ -123,7 +124,10 @@ func (j JobConfig) addToQueueIfDue(runner jobRunner, t time.Time) error {
 	}
 
 	if shouldRun {
-		runner.addJob(j)
+		err := runner.addJob(j)
+		if err != nil && !errors.Is(err, ErrRunnerStopping) && !errors.Is(err, ErrJobAlreadyQueued) {
+			return err
+		}
 	}
 
 	return nil

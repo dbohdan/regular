@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"dbohdan.com/denv"
 )
@@ -194,7 +196,7 @@ func TestFuncRunCommand(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := runCommand(tt.name, denv.Env{}, "", tt.command, 0, nil, nil, nil)
+			err := runCommand(context.Background(), tt.name, denv.Env{}, "", tt.command, 0, nil, nil, nil)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("runCommand() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -208,5 +210,287 @@ func TestFuncRunCommand(t *testing.T) {
 				t.Errorf("runCommand() exit status = %d, want %d", exitStatus, tt.exitStatus)
 			}
 		})
+	}
+}
+
+func TestJobRunnerRunningRow(t *testing.T) {
+	log.SetOutput(io.Discard)
+	tmpDir := t.TempDir()
+	db, err := openAppDB(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+
+	runner, err := newJobRunner(db, nil, tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(tmpDir, "started")
+	job := JobConfig{
+		Name:    "running-row-job",
+		Queue:   "q-running-row",
+		Command: []string{"sh", "-c", "touch " + marker + "; sleep 0.3"},
+		Env:     denv.OS(),
+		Notify:  notifyNever,
+		Log:     false,
+	}
+	if err := runner.addJob(job); err != nil {
+		t.Fatal(err)
+	}
+	runner.startNext("q-running-row")
+
+	// Wait for the command to start.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	running, err := db.getRunningJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != 1 || running[0].JobName != "running-row-job" || running[0].QueueName != "q-running-row" {
+		t.Fatalf("running rows = %+v, want one row for running-row-job", running)
+	}
+
+	runner.shutdown(time.Second)
+
+	running, err = db.getRunningJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != 0 {
+		t.Errorf("running rows left after completion: %+v", running)
+	}
+	last, err := db.getLastCompleted("running-row-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last == nil || last.ExitStatus != 0 {
+		t.Errorf("completed = %+v, want exit 0", last)
+	}
+}
+
+func TestShutdownFinishesWithinGrace(t *testing.T) {
+	log.SetOutput(io.Discard)
+	tmpDir := t.TempDir()
+	db, err := openAppDB(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+
+	runner, err := newJobRunner(db, nil, tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(tmpDir, "started")
+	job := JobConfig{
+		Name:    "grace-job",
+		Queue:   "q-grace",
+		Command: []string{"sh", "-c", "touch " + marker + "; sleep 0.2; echo done"},
+		Env:     denv.OS(),
+		Notify:  notifyNever,
+		Log:     false,
+	}
+	if err := runner.addJob(job); err != nil {
+		t.Fatal(err)
+	}
+	runner.startNext("q-grace")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	runner.shutdown(5 * time.Second)
+
+	last, err := db.getLastCompleted("grace-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last == nil {
+		t.Fatal("expected completed job")
+	}
+	if last.ExitStatus != 0 || last.Error != "" {
+		t.Errorf("completed = %+v, want clean success", last)
+	}
+}
+
+func TestShutdownKillsAfterGrace(t *testing.T) {
+	log.SetOutput(io.Discard)
+	tmpDir := t.TempDir()
+	db, err := openAppDB(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+
+	runner, err := newJobRunner(db, nil, tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(tmpDir, "started")
+	job := JobConfig{
+		Name:    "long-job",
+		Queue:   "q-long",
+		Command: []string{"sh", "-c", "touch " + marker + "; sleep 30"},
+		Env:     denv.OS(),
+		Notify:  notifyNever,
+		Log:     false,
+		OnComplete: func(cj CompletedJob) {
+			_ = cj
+		},
+	}
+	if err := runner.addJob(job); err != nil {
+		t.Fatal(err)
+	}
+	runner.startNext("q-long")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	start := time.Now()
+	runner.shutdown(100 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Errorf("shutdown took %v, expected a quick kill after grace", elapsed)
+	}
+
+	last, err := db.getLastCompleted("long-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last == nil {
+		t.Fatal("expected an interrupted completed record")
+	}
+	if last.Error != shutdownInterruptedError {
+		t.Errorf("error = %q, want %q", last.Error, shutdownInterruptedError)
+	}
+	if last.ExitStatus != interruptedExitStatus {
+		t.Errorf("exit status = %d, want %d", last.ExitStatus, interruptedExitStatus)
+	}
+
+	running, err := db.getRunningJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != 0 {
+		t.Errorf("running rows left: %+v", running)
+	}
+}
+
+func TestShutdownDropsQueuedJobs(t *testing.T) {
+	log.SetOutput(io.Discard)
+	tmpDir := t.TempDir()
+	db, err := openAppDB(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+
+	runner, err := newJobRunner(db, nil, tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dropped []CompletedJob
+	dropCh := make(chan CompletedJob, 1)
+
+	marker := filepath.Join(tmpDir, "started")
+	job1 := JobConfig{
+		Name:    "head-job",
+		Queue:   "q-drop",
+		Command: []string{"sh", "-c", "touch " + marker + "; sleep 0.2"},
+		Env:     denv.OS(),
+		Notify:  notifyNever,
+		Log:     false,
+	}
+	job2 := JobConfig{
+		Name:    "queued-job",
+		Queue:   "q-drop",
+		Command: []string{"true"},
+		Env:     denv.OS(),
+		Notify:  notifyNever,
+		Log:     false,
+		OnComplete: func(cj CompletedJob) {
+			dropped = append(dropped, cj)
+			dropCh <- cj
+		},
+	}
+	if err := runner.addJob(job1); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.addJob(job2); err != nil {
+		t.Fatal(err)
+	}
+	runner.startNext("q-drop")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("head job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	runner.shutdown(5 * time.Second)
+
+	select {
+	case cj := <-dropCh:
+		if cj.Error != shutdownInterruptedError || cj.ExitStatus != interruptedExitStatus {
+			t.Errorf("dropped job completion = %+v, want interrupted", cj)
+		}
+	default:
+		t.Fatal("queued job's OnComplete was not called")
+	}
+
+	last, err := db.getLastCompleted("queued-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != nil {
+		t.Errorf("dropped job should not have a completed record, got %+v", last)
+	}
+}
+
+func TestAddJobAfterShutdown(t *testing.T) {
+	log.SetOutput(io.Discard)
+	runner, err := newJobRunner(nil, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.shutdown(0)
+
+	err = runner.addJob(JobConfig{Name: "late"})
+	if !errors.Is(err, ErrRunnerStopping) {
+		t.Errorf("addJob after shutdown = %v, want ErrRunnerStopping", err)
 	}
 }

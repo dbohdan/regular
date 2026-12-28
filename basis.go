@@ -53,8 +53,17 @@ const (
 	scanInterval     = 5 * time.Second
 	scheduleInterval = time.Minute
 
+	shutdownGrace = 10 * time.Second
+	waitDelay     = 5 * time.Second
+
 	defaultLogLines  = 10
 	maxLogBufferSize = 256 * 1024
+)
+
+const (
+	shutdownInterruptedError = "interrupted by shutdown"
+	orphanedJobError         = "interrupted: regular exited while job was running"
+	interruptedExitStatus    = -1
 )
 
 var (

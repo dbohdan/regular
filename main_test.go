@@ -133,10 +133,15 @@ func TestRunCommandHelp(t *testing.T) {
 
 func TestRunCommand(t *testing.T) {
 	tempDir := createTempDir(t)
-	_, _, err := commandWithDirs(tempDir, "run")
+	t.Setenv(socketEnv, filepath.Join(tempDir, "no-such.sock"))
+	stdout, _, err := commandWithDirs(tempDir, "run")
 
-	if err != nil {
-		t.Errorf("Expected no error for 'run', got %v", err)
+	if err == nil {
+		t.Error("Expected error for 'run' without a daemon")
+	}
+
+	if !strings.Contains(stdout, "regular is not running") {
+		t.Errorf("Expected 'regular is not running' in output, got %q", stdout)
 	}
 }
 

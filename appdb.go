@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -65,9 +66,25 @@ func createSchema(db *sql.DB) error {
 		);
 
 		CREATE INDEX IF NOT EXISTS idx_job_logs_completed_job_id ON job_logs(completed_job_id);
+
+		CREATE TABLE IF NOT EXISTS running_jobs (
+			id INTEGER PRIMARY KEY,
+			job_name TEXT NOT NULL,
+			queue_name TEXT NOT NULL,
+			started DATETIME NOT NULL
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_running_jobs_job_name ON running_jobs(job_name);
 	`)
 
 	return err
+}
+
+type RunningJob struct {
+	ID        int64
+	JobName   string
+	QueueName string
+	Started   time.Time
 }
 
 func (c *appDB) saveCompletedJob(jobName string, completed CompletedJob, logs []logFile) error {
@@ -79,6 +96,14 @@ func (c *appDB) saveCompletedJob(jobName string, completed CompletedJob, logs []
 		_ = tx.Rollback()
 	}()
 
+	if err := c.insertCompletedJob(tx, jobName, completed, logs); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (c *appDB) insertCompletedJob(tx *sql.Tx, jobName string, completed CompletedJob, logs []logFile) error {
 	result, err := tx.Exec(`
 		INSERT INTO completed_jobs (
 			job_name,
@@ -108,7 +133,119 @@ func (c *appDB) saveCompletedJob(jobName string, completed CompletedJob, logs []
 		}
 	}
 
+	return nil
+}
+
+func (c *appDB) insertRunningJob(jobName, queueName string, started time.Time) (int64, error) {
+	result, err := c.db.Exec(`
+		INSERT INTO running_jobs (
+			job_name,
+			queue_name,
+			started
+		) VALUES (?, ?, ?)`,
+		jobName,
+		queueName,
+		started,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	return result.LastInsertId()
+}
+
+func (c *appDB) finishRunningJob(runningID int64, jobName string, completed CompletedJob, logs []logFile) error {
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := c.insertCompletedJob(tx, jobName, completed, logs); err != nil {
+		return err
+	}
+
+	result, err := tx.Exec(`DELETE FROM running_jobs WHERE id = ?`, runningID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("expected to delete 1 running job row, deleted %d", affected)
+	}
+
 	return tx.Commit()
+}
+
+func (c *appDB) getRunningJobs() ([]RunningJob, error) {
+	rows, err := c.db.Query(`
+		SELECT id, job_name, queue_name, started
+		FROM running_jobs
+		ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var running []RunningJob
+	for rows.Next() {
+		var rj RunningJob
+		if err := rows.Scan(&rj.ID, &rj.JobName, &rj.QueueName, &rj.Started); err != nil {
+			return nil, err
+		}
+		running = append(running, rj)
+	}
+
+	return running, rows.Err()
+}
+
+// reconcileRunningJobs converts rows left over from a previous process into
+// completed jobs. Call it only while holding app.lock: any running_jobs row
+// then necessarily belongs to a dead process. It returns the jobs it marked
+// as interrupted.
+func (c *appDB) reconcileRunningJobs() ([]RunningJob, error) {
+	running, err := c.getRunningJobs()
+	if err != nil {
+		return nil, err
+	}
+	if len(running) == 0 {
+		return nil, nil
+	}
+
+	tx, err := c.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	for _, rj := range running {
+		completed := CompletedJob{
+			Error:      orphanedJobError,
+			ExitStatus: interruptedExitStatus,
+			Started:    rj.Started,
+			Finished:   rj.Started,
+		}
+		if err := c.insertCompletedJob(tx, rj.JobName, completed, nil); err != nil {
+			return nil, err
+		}
+
+		if _, err := tx.Exec(`DELETE FROM running_jobs WHERE id = ?`, rj.ID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return running, nil
 }
 
 func (c *appDB) saveLogFile(tx *sql.Tx, jobID int64, logName, path string) error {

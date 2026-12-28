@@ -95,15 +95,23 @@ Run specific jobs once:
 - **regular run** [**--force**] [_job-names_...]
 
 > [!NOTE]
-> When a `regular start` daemon is running, `run` connects to it over a Unix socket and streams the job's stdout, stderr, and exit code back to your terminal.
+> `run` requires a `regular start` daemon. It connects to it over a Unix socket and streams the job's stdout, stderr, and exit code back to your terminal.
 > Ad hoc runs use the same queues and avoid duplication just like scheduled runs.
->
-> With no daemon running, `run` falls back to executing the job in its own process.
-> Concurrent standalone invocations avoid conflict using a lock file in the state directory.
+> If no daemon is running, `run` fails with an error.
 
 Check job status:
 
 - **regular status** [**-l** _lines_] [_job-names_...]
+
+`status` shows jobs that are currently running (from the state database).
+If the daemon lock is not held, leftover running entries are marked as stale.
+
+Shutdown:
+
+`regular start` handles SIGINT and SIGTERM. It stops accepting connections and drops queued jobs, then gives running jobs 10 seconds to finish normally.
+After that it kills their process groups and records them as interrupted.
+A job still running when the daemon exits abruptly is recorded as interrupted on the next daemon start.
+Interrupted jobs are not emailed about.
 
 View application log:
 
@@ -128,7 +136,7 @@ Default paths (override with **-c** and **-s**):
   - Database: `~/.local/state/regular/state.sqlite3`
   - Lock file: `~/.local/state/regular/app.lock`.
     When in use, this file prevents multiple instances of `regular start` from running at the same time.
-    `regular run` also takes this lock when no daemon is running.
+    It also lets `status` tell live running jobs from entries left behind by a crashed daemon.
   - Logs for the latest job: `~/.local/state/regular/<job>/{stdout,stderr}.log`.
     These logs and earlier logs are also stored in the database.
 

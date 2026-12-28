@@ -25,6 +25,9 @@ type jobScheduler struct {
 
 	mu     sync.RWMutex
 	scanMu sync.Mutex
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 }
 
 type envFileState struct {
@@ -62,6 +65,7 @@ func newJobScheduler() *jobScheduler {
 	return &jobScheduler{
 		byName:  make(map[string]JobConfig),
 		entries: make(map[string]*jobEntry),
+		stopCh:  make(chan struct{}),
 	}
 }
 
@@ -72,7 +76,7 @@ func newJobSchedulerFor(configRoot string) *jobScheduler {
 	return jsc
 }
 
-func (jsc *jobScheduler) addDueJobsToQueue(runner jobRunner, t time.Time) error {
+func (jsc *jobScheduler) addDueJobsToQueue(runner *jobRunner, t time.Time) error {
 	jsc.mu.RLock()
 	defer jsc.mu.RUnlock()
 
@@ -86,7 +90,22 @@ func (jsc *jobScheduler) addDueJobsToQueue(runner jobRunner, t time.Time) error 
 	return nil
 }
 
-func (jsc *jobScheduler) schedule(runner jobRunner) error {
+func (jsc *jobScheduler) stop() {
+	jsc.stopOnce.Do(func() {
+		if jsc.stopCh != nil {
+			close(jsc.stopCh)
+		}
+	})
+}
+
+func (jsc *jobScheduler) stopped() <-chan struct{} {
+	if jsc.stopCh == nil {
+		return nil
+	}
+	return jsc.stopCh
+}
+
+func (jsc *jobScheduler) schedule(runner *jobRunner) error {
 	ticker := time.NewTicker(scheduleInterval)
 	defer ticker.Stop()
 
@@ -98,7 +117,13 @@ func (jsc *jobScheduler) schedule(runner jobRunner) error {
 		return err
 	}
 
-	for range ticker.C {
+	for {
+		select {
+		case <-jsc.stopped():
+			return nil
+		case <-ticker.C:
+		}
+
 		last = current
 		current = time.Now()
 
@@ -120,8 +145,6 @@ func (jsc *jobScheduler) schedule(runner jobRunner) error {
 			}
 		}
 	}
-
-	return nil
 }
 
 // scanLoop rescans the config directory every scanInterval.
@@ -129,9 +152,14 @@ func (jsc *jobScheduler) scanLoop() {
 	ticker := time.NewTicker(scanInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		if _, err := jsc.scan(jsc.configRoot); err != nil {
-			log.Printf("Failed to scan config directory: %v", err)
+	for {
+		select {
+		case <-jsc.stopped():
+			return
+		case <-ticker.C:
+			if _, err := jsc.scan(jsc.configRoot); err != nil {
+				log.Printf("Failed to scan config directory: %v", err)
+			}
 		}
 	}
 }
