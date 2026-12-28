@@ -1,6 +1,6 @@
 module dbohdan.com/regular
 
-go 1.22
+go 1.26
 
 require (
 	dbohdan.com/denv v0.1.0

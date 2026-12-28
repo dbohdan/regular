@@ -20,7 +20,7 @@
 
 ## Installation
 
-You will need Go 1.22 or later:
+You will need Go 1.26 or later:
 
 ```shell
 go install dbohdan.com/regular@latest
