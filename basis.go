@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	version = "0.4.0"
+	version = "0.5.0"
 
 	appDBFileName         = "state.sqlite3"
 	appLockFileName       = "app.lock"
