@@ -23,10 +23,23 @@ func openAppDB(stateRoot string) (*appDB, error) {
 	}
 
 	dbPath := filepath.Join(stateRoot, appDBFileName)
-	db, err := sql.Open("sqlite", dbPath)
+	// Enable WAL for concurrent readers (e.g. `regular status`) alongside a
+	// writer, set a busy timeout so concurrent writers wait instead of
+	// failing immediately, and use immediate transactions to avoid upgrade
+	// deadlocks between readers and writers.
+	dsn := dbPath +
+		"?_pragma=busy_timeout(5000)" +
+		"&_pragma=journal_mode(WAL)" +
+		"&_pragma=foreign_keys(ON)" +
+		"&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %v", err)
 	}
+	// SQLite allows one writer at a time. Serializing connections in process
+	// plus busy_timeout in the DSN ensures concurrent job completions wait
+	// rather than returning SQLITE_BUSY.
+	db.SetMaxOpenConns(1)
 
 	if err := createSchema(db); err != nil {
 		db.Close()

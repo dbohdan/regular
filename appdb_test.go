@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -230,5 +232,53 @@ func TestReconcileRunningJobs(t *testing.T) {
 	}
 	if len(reconciled) != 0 {
 		t.Errorf("second reconcile returned %d rows, want 0", len(reconciled))
+	}
+}
+
+func TestConcurrentRunningJobTransitions(t *testing.T) {
+	db, err := openAppDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("openAppDB: %v", err)
+	}
+	defer db.close()
+
+	const workers = 8
+	const rounds = 10
+
+	errs := make(chan error, workers*rounds)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				name := fmt.Sprintf("job%d", w)
+				started := time.Now()
+				id, err := db.insertRunningJob(name, "q", started)
+				if err != nil {
+					errs <- fmt.Errorf("insert %s: %w", name, err)
+					continue
+				}
+				time.Sleep(2 * time.Millisecond)
+				cj := CompletedJob{Started: started, Finished: time.Now(), ExitStatus: 0}
+				if err := db.finishRunningJob(id, name, cj, nil); err != nil {
+					errs <- fmt.Errorf("finish %s: %w", name, err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("concurrent DB access failed: %v", err)
+	}
+
+	running, err := db.getRunningJobs()
+	if err != nil {
+		t.Fatalf("getRunningJobs: %v", err)
+	}
+	if len(running) != 0 {
+		t.Errorf("running jobs left after all completions: %d", len(running))
 	}
 }
