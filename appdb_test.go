@@ -282,3 +282,31 @@ func TestConcurrentRunningJobTransitions(t *testing.T) {
 		t.Errorf("running jobs left after all completions: %d", len(running))
 	}
 }
+
+func TestOpenAppDBSafePragmas(t *testing.T) {
+	db, err := openAppDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("openAppDB: %v", err)
+	}
+	defer db.close()
+
+	var journalMode string
+	if err := db.db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Errorf("journal_mode = %q, want %q", journalMode, "wal")
+	}
+
+	var busyTimeout int
+	if err := db.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout <= 0 {
+		t.Errorf("busy_timeout = %d, want a positive timeout", busyTimeout)
+	}
+
+	if got := db.db.Stats().MaxOpenConnections; got != 1 {
+		t.Errorf("MaxOpenConnections = %d, want 1", got)
+	}
+}

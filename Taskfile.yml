@@ -45,3 +45,11 @@ tasks:
       - build-regular
     cmds:
       - go test ./...
+
+  test-full:
+    desc: 'Run unit and integration tests'
+    deps:
+      - build-regular
+    cmds:
+      - go test ./...
+      - go test -tags integration ./...
