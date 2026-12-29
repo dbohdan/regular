@@ -53,7 +53,7 @@ jobs:
             PATH=$(go env GOPATH)/bin:$PATH
 
             go install 'github.com/go-task/task/v3/cmd/task@${{ env.TASK_VERSION }}'
-            task
+            task test-full
 
   linux:
     runs-on: ubuntu-latest
@@ -72,7 +72,7 @@ jobs:
 
     - name: Build and test
       run: |
-        task
+        task test-full
 
   mac:
     runs-on: macos-latest
@@ -91,4 +91,4 @@ jobs:
 
     - name: Build and test
       run: |
-        task
+        task test-full
